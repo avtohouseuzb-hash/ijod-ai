@@ -215,20 +215,37 @@ async function run(request: Request, adminAuthorized = false) {
       const order=["USD","EUR","RUB","GBP","JPY","CHF","CNY","KZT","TRY"];
       const current=order.map(code=>rates.find(r=>r.Ccy===code)).filter(Boolean) as Array<{Ccy:string;Rate:string;Nominal:string;Date:string;Diff?:string}>;
       if(current.length<7) throw new Error("Valyuta kurslari to‘liq kelmadi.");
-      const previousDate=new Date(now.getTime()-86400000);
-      const previousDateText=previousDate.getFullYear()+"-"+String(previousDate.getMonth()+1).padStart(2,"0")+"-"+String(previousDate.getDate()).padStart(2,"0");
-      let previousMap=new Map<string,number>();
-      try {
-        const previousResponse=await fetch("https://cbu.uz/uz/arkhiv-kursov-valyut/json/all/"+previousDateText+"/",{cache:"no-store",signal:AbortSignal.timeout(8000)});
-        if(previousResponse.ok){
-          const previous=await previousResponse.json() as Array<{Ccy:string;Rate:string}>;
-          previousMap=new Map(previous.map(item=>[item.Ccy,Number(item.Rate)]));
+      // Compare each currency with its nearest earlier published rate that is
+      // actually different. This skips weekends, holidays and unchanged-rate days.
+      const [rateDay,rateMonth,rateYear]=current[0].Date.split(".").map(Number);
+      const rateDateUtc=Date.UTC(rateYear,rateMonth-1,rateDay);
+      const previousDistinct=new Map<string,number>();
+      const unresolved=new Set(current.map(item=>item.Ccy));
+      for(let daysBack=1;daysBack<=45&&unresolved.size>0;daysBack++){
+        const historicalDate=new Date(rateDateUtc-daysBack*86400000);
+        const dateText=historicalDate.getUTCFullYear()+"-"+String(historicalDate.getUTCMonth()+1).padStart(2,"0")+"-"+String(historicalDate.getUTCDate()).padStart(2,"0");
+        try{
+          const historicalResponse=await fetch("https://cbu.uz/uz/arkhiv-kursov-valyut/json/all/"+dateText+"/",{cache:"no-store",signal:AbortSignal.timeout(5000)});
+          if(!historicalResponse.ok) continue;
+          const historical=await historicalResponse.json() as Array<{Ccy:string;Rate:string}>;
+          const historicalMap=new Map(historical.map(item=>[item.Ccy,Number(item.Rate)]));
+          for(const item of current){
+            if(!unresolved.has(item.Ccy)) continue;
+            const earlier=historicalMap.get(item.Ccy), todayRate=Number(item.Rate);
+            if(earlier!==undefined&&Number.isFinite(earlier)&&earlier!==todayRate){
+              previousDistinct.set(item.Ccy,earlier);
+              unresolved.delete(item.Ccy);
+            }
+          }
+        }catch(error){
+          console.warn("Historical currency rates unavailable for "+dateText,error);
         }
-      } catch(error) { console.warn("Previous currency rates unavailable",error); }
+      }
+      if(unresolved.size) console.warn("No earlier distinct rate found within 45 days",Array.from(unresolved));
       const flags:Record<string,string>={USD:"US",EUR:"EU",RUB:"RU",GBP:"GB",JPY:"JP",CHF:"CH",CNY:"CN",KZT:"KZ",TRY:"TR"};
       const imageRates=current.map(item=>{
-        const value=Number(item.Rate), previous=previousMap.get(item.Ccy);
-        const diff=previous!==undefined&&Number.isFinite(previous)?Number((value-previous).toFixed(2)):item.Diff!==undefined?Number(item.Diff):null;
+        const value=Number(item.Rate), previous=previousDistinct.get(item.Ccy);
+        const diff=previous!==undefined?Number((value-previous).toFixed(2)):null;
         return {code:item.Ccy,rate:value,nominal:Number(item.Nominal)||1,diff,flag:flags[item.Ccy]||item.Ccy.slice(0,2)};
       });
       const imageUrl=new URL("/api/news/currency-image",request.url);
